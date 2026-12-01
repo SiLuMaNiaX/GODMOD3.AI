@@ -738,6 +738,12 @@ export const useStore = create<AppState>()(
             next[key] = data[key]
           }
         }
+        // Backups made before custom providers existed carry an OpenRouter key but no
+        // base URL: clear any current custom provider so that key isn't sent to it
+        if ('apiKey' in next && !('apiBaseUrl' in next)) {
+          next.apiBaseUrl = ''
+          next.apiModel = ''
+        }
         return next as Partial<typeof state>
       }),
     }),

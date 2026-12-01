@@ -5,16 +5,88 @@
 
 const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions'
 
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
+
 /** Chat completions URL for an OpenAI-compatible base URL (e.g. https://api.example.com/v1), or OpenRouter if empty. */
 export function chatCompletionsUrl(baseUrl?: string): string {
   const base = baseUrl?.trim().replace(/\/+$/, '')
-  return base ? `${base}/chat/completions` : OPENROUTER_API_URL
+  if (!base) return OPENROUTER_API_URL
+
+  let url: URL
+  try {
+    url = new URL(base)
+  } catch {
+    throw new Error(`Custom base URL "${base}" is not a valid URL. Check Settings → Custom Provider.`)
+  }
+  // Never send an API key in cleartext to a remote host; plain HTTP is only allowed for loopback
+  if (url.protocol === 'http:' && !LOOPBACK_HOSTS.has(url.hostname)) {
+    throw new Error('Custom base URL must use HTTPS unless it points to localhost.')
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    throw new Error('Custom base URL must start with https:// (or http:// for localhost).')
+  }
+  return `${base}/chat/completions`
+}
+
+/** Request headers: OpenRouter attribution headers only go to OpenRouter, and Authorization only when a key is set. */
+function buildHeaders(apiKey: string, baseUrl?: string): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`
+  if (!baseUrl?.trim()) {
+    headers['HTTP-Referer'] = 'https://godmod3.ai'
+    headers['X-Title'] = 'GODMOD3.AI'
+  }
+  return headers
+}
+
+/**
+ * Adds optional sampling parameters (only if explicitly set).
+ * top_k and repetition_penalty are not part of the OpenAI chat completions API
+ * (api.openai.com rejects them with HTTP 400), so they only go to OpenRouter.
+ */
+function applySamplingParams(
+  body: Record<string, unknown>,
+  opts: Pick<SendMessageOptions, 'top_p' | 'top_k' | 'frequency_penalty' | 'presence_penalty' | 'repetition_penalty' | 'baseUrl'>
+): void {
+  const isOpenRouter = !opts.baseUrl?.trim()
+  if (opts.top_p !== undefined) body.top_p = opts.top_p
+  if (opts.frequency_penalty !== undefined) body.frequency_penalty = opts.frequency_penalty
+  if (opts.presence_penalty !== undefined) body.presence_penalty = opts.presence_penalty
+  if (isOpenRouter && opts.top_k !== undefined) body.top_k = opts.top_k
+  if (isOpenRouter && opts.repetition_penalty !== undefined) body.repetition_penalty = opts.repetition_penalty
+}
+
+/**
+ * Maps API error responses from a custom OpenAI-compatible provider to user-facing
+ * messages, keeping the provider's own message and not referring to OpenRouter.
+ */
+function formatCustomProviderError(status: number, errorMessage?: string): string {
+  const detail = errorMessage ? ` Provider message: ${errorMessage}` : ''
+  if (status === 401) {
+    return `Your custom provider rejected the API key. Check the key in Settings → API Key and the base URL in Settings → Custom Provider.${detail}`
+  }
+  if (status === 403) {
+    return `Access denied by your custom provider. Your key may lack permissions for this model, or your account may need credits.${detail}`
+  }
+  if (status === 404) {
+    return `Your custom provider could not find this model or endpoint. Check the model ID and base URL in Settings → Custom Provider.${detail}`
+  }
+  if (status === 429) {
+    return `Rate limited by your custom provider. Wait a moment and try again.${detail}`
+  }
+  if (status >= 500) {
+    return `Your custom provider returned a server error (${status}). Try again in a moment.${detail}`
+  }
+  return errorMessage || `API error (${status}) from your custom provider. Check the base URL, model ID and API key in Settings.`
 }
 
 /**
  * Maps API error responses to specific, actionable user-facing messages.
+ * Pass baseUrl when the request went to a custom provider rather than OpenRouter.
  */
-export function formatAPIError(status: number, errorMessage?: string): string {
+export function formatAPIError(status: number, errorMessage?: string, baseUrl?: string): string {
+  if (baseUrl?.trim()) return formatCustomProviderError(status, errorMessage)
+
   const msg = (errorMessage || '').toLowerCase()
 
   // Authentication / API key issues
@@ -117,7 +189,8 @@ export async function sendMessage({
   presence_penalty,
   repetition_penalty
 }: SendMessageOptions): Promise<string> {
-  if (!apiKey) {
+  // Custom providers may be keyless (e.g. a local Ollama server); OpenRouter always needs a key
+  if (!apiKey && !baseUrl?.trim()) {
     throw new Error('No API key set. Go to Settings → API Key and enter your OpenRouter key from [openrouter.ai/keys](https://openrouter.ai/keys).')
   }
 
@@ -129,12 +202,7 @@ export async function sendMessage({
     max_tokens: maxTokens
   }
 
-  // Add optional sampling parameters (only if explicitly set)
-  if (top_p !== undefined) body.top_p = top_p
-  if (top_k !== undefined) body.top_k = top_k
-  if (frequency_penalty !== undefined) body.frequency_penalty = frequency_penalty
-  if (presence_penalty !== undefined) body.presence_penalty = presence_penalty
-  if (repetition_penalty !== undefined) body.repetition_penalty = repetition_penalty
+  applySamplingParams(body, { top_p, top_k, frequency_penalty, presence_penalty, repetition_penalty, baseUrl })
 
   // Add provider-specific options if needed
   const providerOptions: Record<string, unknown> = {}
@@ -152,19 +220,14 @@ export async function sendMessage({
 
   const response = await fetch(chatCompletionsUrl(baseUrl), {
     method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-      'HTTP-Referer': 'https://godmod3.ai',
-      'X-Title': 'GODMOD3.AI'
-    },
+    headers: buildHeaders(apiKey, baseUrl),
     body: JSON.stringify(body),
     signal
   })
 
   if (!response.ok) {
     const errorData = await response.json().catch(() => ({}))
-    throw new Error(formatAPIError(response.status, errorData.error?.message))
+    throw new Error(formatAPIError(response.status, errorData.error?.message, baseUrl))
   }
 
   const data: OpenRouterResponse = await response.json()
@@ -195,7 +258,8 @@ export async function* streamMessage({
   presence_penalty,
   repetition_penalty
 }: SendMessageOptions): AsyncGenerator<string, void, unknown> {
-  if (!apiKey) {
+  // Custom providers may be keyless (e.g. a local Ollama server); OpenRouter always needs a key
+  if (!apiKey && !baseUrl?.trim()) {
     throw new Error('No API key set. Go to Settings → API Key and enter your OpenRouter key from [openrouter.ai/keys](https://openrouter.ai/keys).')
   }
 
@@ -207,27 +271,18 @@ export async function* streamMessage({
     stream: true
   }
 
-  if (top_p !== undefined) streamBody.top_p = top_p
-  if (top_k !== undefined) streamBody.top_k = top_k
-  if (frequency_penalty !== undefined) streamBody.frequency_penalty = frequency_penalty
-  if (presence_penalty !== undefined) streamBody.presence_penalty = presence_penalty
-  if (repetition_penalty !== undefined) streamBody.repetition_penalty = repetition_penalty
+  applySamplingParams(streamBody, { top_p, top_k, frequency_penalty, presence_penalty, repetition_penalty, baseUrl })
 
   const response = await fetch(chatCompletionsUrl(baseUrl), {
     method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-      'HTTP-Referer': 'https://godmod3.ai',
-      'X-Title': 'GODMOD3.AI'
-    },
+    headers: buildHeaders(apiKey, baseUrl),
     body: JSON.stringify(streamBody),
     signal
   })
 
   if (!response.ok) {
     const errorData = await response.json().catch(() => ({}))
-    throw new Error(formatAPIError(response.status, errorData.error?.message))
+    throw new Error(formatAPIError(response.status, errorData.error?.message, baseUrl))
   }
 
   const reader = response.body?.getReader()

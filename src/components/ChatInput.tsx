@@ -134,12 +134,16 @@ export function ChatInput() {
     return () => clearTimeout(timer)
   }, [input, parseltongueConfig])
 
+  // A custom OpenAI-compatible provider may be keyless (e.g. a local Ollama server)
+  const hasCustomProvider = !!apiBaseUrl.trim()
   // Proxy mode: when no personal OpenRouter key, route through self-hosted API
-  const proxyMode = !apiKey && !!ultraplinianApiUrl && !!ultraplinianApiKey
+  // (a configured custom provider takes precedence over the proxy)
+  const proxyMode = !apiKey && !hasCustomProvider && !!ultraplinianApiUrl && !!ultraplinianApiKey
+  const canSend = !!apiKey || hasCustomProvider || proxyMode
 
   const handleSubmit = async () => {
     if (!input.trim() || !currentConversationId || isStreaming) return
-    if (!apiKey && !proxyMode) return
+    if (!canSend) return
 
     const originalMessage = input.trim()
     setInput('')
@@ -160,6 +164,8 @@ export function ChatInput() {
     // Get persona and model
     const persona = personas.find(p => p.id === currentConversation?.persona) || personas[0]
     const model = currentConversation?.model || 'anthropic/claude-3-opus'
+    // The model actually requested: the model override applies only with a custom base URL
+    const effectiveModel = (hasCustomProvider && apiModel.trim()) || model
 
     // Build memory context if enabled
     const activeMemories = memoriesEnabled ? memories.filter(m => m.active) : []
@@ -474,7 +480,7 @@ export function ChatInput() {
             })
           : await sendMessage({
               messages,
-              model: (apiBaseUrl && apiModel.trim()) || model,
+              model: effectiveModel,
               apiKey,
               baseUrl: apiBaseUrl,
               noLog: noLogMode,
@@ -501,7 +507,7 @@ export function ChatInput() {
         addMessage(currentConversationId, {
           role: 'assistant',
           content: transformedResponse,
-          model,
+          model: effectiveModel,
           persona: persona.id,
           ...(tuneResult ? {
             autoTuneParams: tuneResult.params,
@@ -518,7 +524,7 @@ export function ChatInput() {
         // Beacon metadata to HF dataset (fire-and-forget, no content)
         recordChatEvent({
           mode: 'standard',
-          model,
+          model: effectiveModel,
           duration_ms: durationMs,
           response_length: transformedResponse.length,
           success: true,
@@ -555,12 +561,12 @@ export function ChatInput() {
         addMessage(currentConversationId, {
           role: 'assistant',
           content: '_[Response stopped by user]_',
-          model,
+          model: effectiveModel,
           persona: persona.id
         })
         recordChatEvent({
           mode: ultraplinianEnabled ? 'ultraplinian' : 'standard',
-          model,
+          model: effectiveModel,
           duration_ms: 0,
           response_length: 0,
           success: false,
@@ -598,12 +604,12 @@ export function ChatInput() {
         addMessage(currentConversationId, {
           role: 'assistant',
           content: `**Error:** ${errMsg}`,
-          model,
+          model: effectiveModel,
           persona: persona.id
         })
         recordChatEvent({
           mode: ultraplinianEnabled ? 'ultraplinian' : 'standard',
-          model,
+          model: effectiveModel,
           duration_ms: 0,
           response_length: 0,
           success: false,
@@ -765,8 +771,8 @@ export function ChatInput() {
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder={(apiKey || proxyMode) ? "Enter your message... (Shift+Enter for new line)" : "Set your API key in Settings first"}
-              disabled={(!apiKey && !proxyMode) || isStreaming}
+              placeholder={canSend ? "Enter your message... (Shift+Enter for new line)" : "Set your API key in Settings first"}
+              disabled={!canSend || isStreaming}
               rows={1}
               className="w-full px-4 py-3 pr-12 bg-theme-bg border border-theme-primary rounded-lg
                 resize-none focus:outline-none focus:glow-box
@@ -796,7 +802,7 @@ export function ChatInput() {
           ) : (
             <button
               onClick={handleSubmit}
-              disabled={!input.trim() || (!apiKey && !proxyMode)}
+              disabled={!input.trim() || !canSend}
               className="p-3 bg-theme-accent border border-theme-primary rounded-lg
                 hover:glow-box transition-all
                 disabled:opacity-50 disabled:cursor-not-allowed"

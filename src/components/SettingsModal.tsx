@@ -2171,6 +2171,10 @@ function DataTab() {
       defaultModel: store.defaultModel,
       currentPersona: store.currentPersona,
       apiKey: store.apiKey,
+      // Custom provider: always exported (even when empty) so the key is never
+      // restored without the endpoint it belongs to
+      apiBaseUrl: store.apiBaseUrl,
+      apiModel: store.apiModel,
       // Features
       autoTuneEnabled: store.autoTuneEnabled,
       autoTuneStrategy: store.autoTuneStrategy,
@@ -2257,6 +2261,7 @@ function DataTab() {
         if (memCount > 0) parts.push(`${memCount} memories`)
         if (hasSettings) parts.push('settings')
         if (imported.apiKey) parts.push('API key')
+        if (imported.apiBaseUrl) parts.push('custom provider')
 
         setPendingImport(imported)
         setPendingImportSummary(parts.join(', ') || 'backup data')
